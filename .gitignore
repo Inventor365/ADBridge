@@ -1,0 +1,23 @@
+# User-specific configuration & credentials (NEVER commit)
+config.json
+*.local.json
+.env
+.adbridge/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local downloaded SDK platform-tools & build artifacts
+platform-tools/
+*.zip
+*.log
+build/
+dist/
+*.spec
+ADBTunnel.exe
+ADBridge.exe
