@@ -50,11 +50,33 @@ def get_missing_python_packages(include_gui: bool = True) -> List[Tuple[str, str
     return missing
 
 
+def _safe_print(msg: str) -> None:
+    try:
+        if sys.stdout is not None:
+            print(msg, flush=True)
+    except Exception:
+        pass
+
+
+def _is_windowless() -> bool:
+    try:
+        return sys.stdin is None or sys.stdout is None or not sys.stdin.isatty()
+    except Exception:
+        return True
+
+
 def install_python_packages(
     packages: List[str], on_log: Optional[Callable[[str], None]] = None
 ) -> Tuple[bool, str]:
-    log = on_log or (lambda msg: print(msg, flush=True))
-    cmd = [sys.executable, "-m", "pip", "install", "--upgrade"] + packages
+    log = on_log or _safe_print
+    # If running under pythonw.exe, use python.exe for pip so subprocess streams work cleanly
+    py_exe = sys.executable
+    if os.name == "nt" and py_exe.lower().endswith("pythonw.exe"):
+        candidate = py_exe[:-5] + ".exe"
+        if os.path.isfile(candidate):
+            py_exe = candidate
+
+    cmd = [py_exe, "-m", "pip", "install", "--upgrade"] + packages
     log(f"Installing Python packages: {' '.join(packages)} ...")
     try:
         proc = subprocess.run(
@@ -64,6 +86,7 @@ def install_python_packages(
             encoding="utf-8",
             errors="replace",
             timeout=300,
+            creationflags=CREATE_NO_WINDOW,
         )
         output = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode == 0:
@@ -86,12 +109,12 @@ def bootstrap_python_dependencies(include_gui: bool = True, auto_yes: bool = Fal
     missing_summary = "\n".join(f"  - {mod} ({desc})" for mod, _, desc in missing)
     pip_specs = [spec for _, spec, _ in missing]
 
-    print(f"[ADBridge] Missing required Python dependencies:\n{missing_summary}", flush=True)
+    _safe_print(f"[ADBridge] Missing required Python dependencies:\n{missing_summary}")
 
     should_install = auto_yes
+    windowless = _is_windowless()
     if not should_install:
-        if os.name == "nt" and include_gui and not sys.stdin.isatty():
-            # Show native Windows prompt if launched via pythonw.exe without console
+        if os.name == "nt" and include_gui and windowless:
             MB_YESNO = 0x04
             MB_ICONINFORMATION = 0x40
             IDYES = 6
@@ -105,7 +128,7 @@ def bootstrap_python_dependencies(include_gui: bool = True, auto_yes: bool = Fal
             )
             should_install = res == IDYES
         else:
-            print("[ADBridge] Auto-installing missing Python packages via pip...", flush=True)
+            _safe_print("[ADBridge] Auto-installing missing Python packages via pip...")
             should_install = True
 
     if not should_install:
@@ -114,8 +137,8 @@ def bootstrap_python_dependencies(include_gui: bool = True, auto_yes: bool = Fal
     ok, output = install_python_packages(pip_specs)
     if not ok:
         err_msg = f"Failed to auto-install packages:\n{output}\n\nRun manually: pip install {' '.join(pip_specs)}"
-        print(f"[ADBridge] ERROR: {err_msg}", flush=True)
-        if os.name == "nt" and include_gui and not sys.stdin.isatty():
+        _safe_print(f"[ADBridge] ERROR: {err_msg}")
+        if os.name == "nt" and include_gui and windowless:
             ctypes.windll.user32.MessageBoxW(0, err_msg, "ADBridge - Dependency Error", 0x10)
         return False
     return True
@@ -196,7 +219,7 @@ def auto_install_local_adb(
     Automatically downloads and extracts official Google Android SDK Platform-Tools
     for the current OS (Windows, Linux, or macOS) into ~/.adbridge/platform-tools/.
     """
-    log = on_log or (lambda msg: print(msg, flush=True))
+    log = on_log or _safe_print
     sys_name = platform.system()
     url = PLATFORM_TOOLS_URLS.get(sys_name)
     if not url:

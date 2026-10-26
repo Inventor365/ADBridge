@@ -1387,14 +1387,22 @@ class AdbTunnelMainWindow(QMainWindow):
     def _copy_activity_logs(self) -> None:
         QApplication.clipboard().setText(self.activity_log.toPlainText())
 
-    def _quit_app(self) -> None:
-        self.tunnel.stop()
+    def _shutdown_cleanly(self) -> None:
+        try:
+            self.telemetry_timer.stop()
+            self.device_timer.stop()
+        except Exception:
+            pass
         if self.tray_icon:
             self.tray_icon.hide()
+        self.tunnel._running = False
+        threading.Thread(target=self.tunnel.stop, daemon=True).start()
+
+    def _quit_app(self) -> None:
+        self._shutdown_cleanly()
         QApplication.quit()
 
     def closeEvent(self, event) -> None:
-        self.tunnel.stop()
-        if self.tray_icon:
-            self.tray_icon.hide()
+        self._shutdown_cleanly()
         event.accept()
+        QApplication.quit()
