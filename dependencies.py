@@ -24,6 +24,7 @@ PLATFORM_TOOLS_URLS = {
 REQUIRED_PACKAGES = [
     ("paramiko", "paramiko>=3.0.0", "SSH2 protocol & reverse tunnel engine"),
     ("PySide6", "PySide6>=6.5.0", "Qt6 desktop graphical interface"),
+    ("segno", "segno>=1.5.0", "QR codes for Wireless Debugging pairing"),
 ]
 
 
@@ -43,7 +44,7 @@ def is_module_available(module_name: str) -> bool:
 def get_missing_python_packages(include_gui: bool = True) -> List[Tuple[str, str, str]]:
     missing = []
     for mod_name, pip_spec, desc in REQUIRED_PACKAGES:
-        if not include_gui and mod_name == "PySide6":
+        if not include_gui and mod_name in ("PySide6", "segno"):
             continue
         if not is_module_available(mod_name):
             missing.append((mod_name, pip_spec, desc))
@@ -327,7 +328,20 @@ def check_all_dependencies() -> List[DependencyStatus]:
             )
         )
 
-    # 4. Local ADB
+    # 4. segno (QR pairing)
+    results.append(
+        DependencyStatus(
+            name="segno (QR Pairing)",
+            installed=is_module_available("segno"),
+            version_or_path="installed" if is_module_available("segno") else "Missing",
+            details="Generates the Wireless Debugging pairing QR code"
+            if is_module_available("segno")
+            else "Needed for QR-code pairing (Click Update Python Packages)",
+            can_auto_install=not is_module_available("segno"),
+        )
+    )
+
+    # 5. Local ADB
     adb_ok, adb_info, _ = get_adb_version_info()
     results.append(
         DependencyStatus(
@@ -341,7 +355,7 @@ def check_all_dependencies() -> List[DependencyStatus]:
         )
     )
 
-    # 5. System SSH client (for interactive terminal launch)
+    # 6. System SSH client (for interactive terminal launch)
     ssh_path = shutil.which("ssh")
     results.append(
         DependencyStatus(

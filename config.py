@@ -28,6 +28,8 @@ class AppConfig:
     active_profile: str = "Default SSH Server"
     selected_device_serial: str = ""
     auto_connect_on_startup: bool = False
+    minimize_to_tray: bool = False
+    recent_wireless: List[str] = field(default_factory=list)
     profiles: List[ServerProfile] = field(default_factory=lambda: [ServerProfile()])
 
     def get_active_profile(self) -> ServerProfile:
@@ -48,6 +50,14 @@ class AppConfig:
                 return
         self.profiles.append(profile)
         self.active_profile = profile.name
+
+    def remember_wireless(self, addr: str, limit: int = 8) -> None:
+        addr = addr.strip()
+        if not addr:
+            return
+        self.recent_wireless = [a for a in self.recent_wireless if a != addr]
+        self.recent_wireless.insert(0, addr)
+        del self.recent_wireless[limit:]
 
     def delete_profile(self, name: str) -> bool:
         if len(self.profiles) <= 1:
@@ -131,6 +141,8 @@ def load_config() -> AppConfig:
             active_profile=raw.get("active_profile", profiles[0].name),
             selected_device_serial=raw.get("selected_device_serial", ""),
             auto_connect_on_startup=raw.get("auto_connect_on_startup", False),
+            minimize_to_tray=raw.get("minimize_to_tray", False),
+            recent_wireless=[str(a) for a in raw.get("recent_wireless", []) if a],
             profiles=profiles,
         )
     except Exception:
@@ -145,6 +157,8 @@ def save_config(cfg: AppConfig) -> None:
         "active_profile": cfg.active_profile,
         "selected_device_serial": cfg.selected_device_serial,
         "auto_connect_on_startup": cfg.auto_connect_on_startup,
+        "minimize_to_tray": cfg.minimize_to_tray,
+        "recent_wireless": cfg.recent_wireless,
         "profiles": [asdict(p) for p in cfg.profiles],
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:

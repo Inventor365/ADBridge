@@ -31,8 +31,12 @@ class AdbDevice:
     battery_level: str = ""
 
     @property
+    def is_wireless(self) -> bool:
+        return self.connection_type == "Wi-Fi"
+
+    @property
     def connection_type(self) -> str:
-        if ":" in self.serial or "._adb-tls-" in self.serial:
+        if ":" in self.serial or "._adb-tls-" in self.serial or "._tcp" in self.serial:
             return "Wi-Fi"
         if self.serial.startswith("emulator-"):
             return "Emulator"
@@ -136,8 +140,79 @@ class LocalAdbManager:
     def connect_wireless(self, ip_port: str, port: int = 5037) -> Tuple[bool, str]:
         code, out, err = self.run_local_adb(["-P", str(port), "connect", ip_port.strip()], timeout=12)
         msg = (out + err).strip()
-        ok = code == 0 and ("connected to" in msg.lower())
+        low = msg.lower()
+        ok = code == 0 and "connected to" in low and "failed" not in low and "cannot" not in low
         return ok, msg or "Connect finished"
+
+    def disconnect_wireless(self, ip_port: str, port: int = 5037) -> Tuple[bool, str]:
+        code, out, err = self.run_local_adb(["-P", str(port), "disconnect", ip_port.strip()], timeout=8)
+        msg = (out + err).strip()
+        return code == 0 and "error" not in msg.lower(), msg or f"Disconnected {ip_port}"
+
+    # ---- Wireless debugging discovery (mDNS via adb's built-in discovery) ----
+
+    def mdns_available(self, port: int = 5037) -> Tuple[bool, str]:
+        code, out, err = self.run_local_adb(["-P", str(port), "mdns", "check"], timeout=6)
+        msg = (out + err).strip()
+        ok = code == 0 and "unavailable" not in msg.lower() and "error" not in msg.lower()
+        return ok, msg
+
+    def mdns_services(self, port: int = 5037) -> List["MdnsService"]:
+        """
+        Lists Android 11+ Wireless Debugging services advertised on the LAN, as seen by
+        the local adb server (`adb mdns services`).
+        """
+        code, out, _ = self.run_local_adb(["-P", str(port), "mdns", "services"], timeout=6)
+        if code != 0:
+            return []
+        services: List[MdnsService] = []
+        seen = set()
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or line.lower().startswith("list of"):
+                continue
+            parts = [p for p in re.split(r"\t+", line) if p.strip()]
+            if len(parts) < 3:
+                parts = line.split()
+            if len(parts) < 3:
+                continue
+            instance, stype, addr = parts[0].strip(), parts[-2].strip().rstrip("."), parts[-1].strip()
+            if not stype.startswith("_adb"):
+                continue
+            key = (instance, stype, addr)
+            if key in seen:
+                continue
+            seen.add(key)
+            services.append(MdnsService(instance=instance, service_type=stype, address=addr))
+        return services
+
+    def get_device_wifi_ip(self, serial: str, port: int = 5037) -> str:
+        cmd = (
+            "ip -f inet addr show wlan0 2>/dev/null | grep inet; "
+            "ip route 2>/dev/null | grep wlan0"
+        )
+        _, out, _ = self.run_local_adb(["-P", str(port), "-s", serial, "shell", cmd], timeout=6)
+        m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out) or re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", out)
+        return m.group(1) if m else ""
+
+    def switch_usb_to_wifi(self, serial: str, tcp_port: int = 5555, adb_port: int = 5037) -> Tuple[bool, str]:
+        """Enables TCP/IP mode on a USB device, then connects to it over Wi-Fi."""
+        ip = self.get_device_wifi_ip(serial, adb_port)
+        if not ip:
+            return False, "Could not find the device's Wi-Fi IP. Is the phone connected to Wi-Fi?"
+        ok, msg = self.enable_tcpip_mode(serial, tcp_port, adb_port)
+        if not ok:
+            return False, msg
+        time.sleep(1.5)
+        target = f"{ip}:{tcp_port}"
+        last = ""
+        for _ in range(4):
+            ok, last = self.connect_wireless(target, adb_port)
+            if ok:
+                return True, f"{last} — you can unplug the USB cable now."
+            time.sleep(1.0)
+        return False, last or f"Could not connect to {target}"
+
 
     def enable_tcpip_mode(self, serial: str, tcp_port: int = 5555, adb_port: int = 5037) -> Tuple[bool, str]:
         args = ["-P", str(adb_port)]
@@ -213,6 +288,75 @@ class LocalAdbManager:
                             dev.battery_level = m.group(1)
             devices.append(dev)
         return devices
+
+
+@dataclass
+class MdnsService:
+    instance: str
+    service_type: str
+    address: str
+
+    @property
+    def is_pairing(self) -> bool:
+        return "pairing" in self.service_type
+
+    @property
+    def is_connect(self) -> bool:
+        return "tls-connect" in self.service_type or self.service_type.startswith("_adb._tcp")
+
+    @property
+    def ip(self) -> str:
+        return self.address.rsplit(":", 1)[0].strip("[]")
+
+
+def local_ipv4_addresses() -> List[str]:
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    return sorted(ip for ip in ips if not ip.startswith("127.") and not ip.startswith("169.254."))
+
+
+def scan_subnet_for_adb(
+    port: int = 5555,
+    timeout: float = 0.35,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> List[str]:
+    """
+    Scans the local /24 subnet(s) for hosts with the given TCP port open
+    (legacy `adb tcpip 5555` devices that don't advertise via mDNS).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    targets = []
+    for ip in local_ipv4_addresses():
+        base = ip.rsplit(".", 1)[0]
+        targets.extend(f"{base}.{i}" for i in range(1, 255) if f"{base}.{i}" != ip)
+
+    def probe(host: str) -> Optional[str]:
+        if should_stop and should_stop():
+            return None
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return f"{host}:{port}"
+        except Exception:
+            return None
+
+    found: List[str] = []
+    with ThreadPoolExecutor(max_workers=96) as pool:
+        for res in pool.map(probe, targets):
+            if res:
+                found.append(res)
+    return found
 
 
 class AdbSshTunnel:
@@ -420,12 +564,13 @@ class AdbSshTunnel:
                     "banner_timeout": 15,
                     "auth_timeout": 15,
                     "allow_agent": True,
-                    "look_for_keys": bool(profile.key_path.strip()),
+                    # Try ~/.ssh default keys when no password was given (or a key was set)
+                    "look_for_keys": (not profile.password) or bool(profile.key_path.strip()),
                 }
                 if profile.password:
                     connect_kwargs["password"] = profile.password
-                if profile.key_path and os.path.isfile(profile.key_path.strip()):
-                    connect_kwargs["key_filename"] = profile.key_path.strip()
+                if profile.key_path and os.path.isfile(os.path.expanduser(profile.key_path.strip())):
+                    connect_kwargs["key_filename"] = os.path.expanduser(profile.key_path.strip())
 
                 client.connect(**connect_kwargs)
                 self.last_ping_ms = int((time.perf_counter() - t0) * 1000)
@@ -756,12 +901,12 @@ class AdbSshTunnel:
                 "username": p.username.strip(),
                 "timeout": 12,
                 "allow_agent": True,
-                "look_for_keys": bool(p.key_path.strip()),
+                "look_for_keys": (not p.password) or bool(p.key_path.strip()),
             }
             if p.password:
                 kwargs["password"] = p.password
-            if p.key_path and os.path.isfile(p.key_path.strip()):
-                kwargs["key_filename"] = p.key_path.strip()
+            if p.key_path and os.path.isfile(os.path.expanduser(p.key_path.strip())):
+                kwargs["key_filename"] = os.path.expanduser(p.key_path.strip())
 
             temp_client.connect(**kwargs)
             stdin, stdout, stderr = temp_client.exec_command(full_cmd, timeout=timeout)
