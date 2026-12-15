@@ -1,7 +1,7 @@
 """
 ADBridge desktop GUI.
 
-Layout: a sidebar with pages (Overview, Devices, Wireless, Server, Terminal, Activity)
+Layout: a sidebar with pages (Overview, Devices, Wireless, Files, Server, Terminal, Activity)
 on the left and the active page on the right. All slow work (adb calls, SSH, network scans)
 runs on worker threads; results are marshalled back to the Qt thread through `_Invoker`.
 """
@@ -97,6 +97,7 @@ GLYPHS = {
     "server": "",
     "terminal": "",
     "activity": "",
+    "files": "",
     "system": "",
     "arrow": "",
     "phone": "",
@@ -116,6 +117,13 @@ def icon_font() -> Optional[str]:
     return _ICON_FONT or None
 
 
+_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+    '<path d="{d}" stroke="{c}" stroke-width="1.6" fill="none" stroke-linecap="round" '
+    'stroke-linejoin="round"/></svg>'
+)
+
+
 def _write_ui_assets() -> dict:
     """Writes the tiny SVGs the stylesheet needs (combo arrow, checkbox tick)."""
     ui_dir = os.path.join(USER_DATA_DIR, "ui")
@@ -127,6 +135,16 @@ def _write_ui_assets() -> dict:
             f'<path d="M1.5 3.5 L5 7 L8.5 3.5" stroke="{MUTED}" stroke-width="1.6" fill="none" '
             f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
         ),
+        "arrow_up": (
+            "arrow-up.svg",
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">'
+            f'<path d="M1.5 6.5 L5 3 L8.5 6.5" stroke="{MUTED}" stroke-width="1.6" fill="none" '
+            f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        ),
+        "nav_back": ("nav-back.svg", _ICON_SVG.format(d="M13 8 H3.5 M7.5 4 L3.5 8 L7.5 12", c=MUTED)),
+        "nav_up": ("nav-up.svg", _ICON_SVG.format(d="M8 13 V3.5 M4 7.5 L8 3.5 L12 7.5", c=MUTED)),
+        "nav_refresh": ("nav-refresh.svg", _ICON_SVG.format(
+            d="M13 8 A5 5 0 1 1 11.5 4.4 M12.2 1.8 V4.9 H9.1", c=MUTED)),
         "check": (
             "check.svg",
             '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
@@ -263,6 +281,7 @@ QPushButton[variant="ghost"] {{ background: transparent; border-color: transpare
 QPushButton[variant="ghost"]:hover {{ background: {SURFACE_2}; color: {TEXT}; }}
 QPushButton[size="lg"] {{ padding: 12px 22px; font-size: 11pt; border-radius: 10px; }}
 QPushButton[size="sm"] {{ padding: 4px 10px; font-size: 9pt; }}
+QPushButton[size="icon"] {{ padding: 0; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px; }}
 
 QMenu {{ background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 8px; padding: 4px; }}
 QMenu::item {{ padding: 7px 16px; border-radius: 6px; }}
@@ -295,6 +314,26 @@ QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:horizontal {{ background: #2b3240; border-radius: 4px; min-width: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+
+/* File manager */
+QTreeWidget {{
+    background: {BG}; border: 1px solid {BORDER}; border-radius: 8px; outline: none;
+    selection-background-color: #26324d;
+}}
+QTreeWidget::item {{ padding: 5px 2px; border: none; }}
+QTreeWidget::item:hover {{ background: #161b25; }}
+QTreeWidget::item:selected {{ background: #26324d; color: {TEXT}; }}
+QHeaderView {{ background: transparent; border: none; }}
+QHeaderView::section {{
+    background: {BG}; color: {FAINT}; border: none; border-bottom: 1px solid {BORDER};
+    padding: 6px 8px; font-size: 8.5pt; font-weight: 700;
+}}
+QHeaderView::section:hover {{ color: {TEXT}; }}
+QHeaderView::down-arrow {{ image: url({a['arrow']}); width: 9px; height: 9px; subcontrol-position: center right; right: 6px; }}
+QHeaderView::up-arrow {{ image: url({a['arrow_up']}); width: 9px; height: 9px; subcontrol-position: center right; right: 6px; }}
+QProgressBar {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 4px; }}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
+QSplitter::handle {{ background: transparent; }}
 
 QLabel#toast {{
     background: {SURFACE_2}; border: 1px solid {BORDER}; border-radius: 10px;
@@ -776,6 +815,9 @@ class DeviceRow(QFrame):
         if dev.connection_type == "USB" and dev.state == "device":
             h.addWidget(button("Switch to Wi-Fi", lambda: win.switch_device_to_wifi(dev.serial), size="sm",
                                tip="Enable ADB over TCP/IP (port 5555) and connect wirelessly"))
+        if dev.state in ("device", "recovery"):
+            h.addWidget(button("Files", lambda: win.browse_device_files(dev.serial), size="sm",
+                               tip="Browse, upload and download files on this device"))
         if dev.is_wireless:
             h.addWidget(button("Disconnect", lambda: win.disconnect_wireless(dev.serial), size="sm"))
         if not selected:
@@ -818,6 +860,7 @@ PAGES = [
     ("overview", "Overview"),
     ("devices", "Devices"),
     ("wireless", "Wireless"),
+    ("files", "Files"),
     ("server", "Server"),
     ("terminal", "Terminal"),
     ("activity", "Activity"),
@@ -905,6 +948,7 @@ class AdbTunnelMainWindow(QMainWindow):
             "overview": self._build_overview_page,
             "devices": self._build_devices_page,
             "wireless": self._build_wireless_page,
+            "files": self._build_files_page,
             "server": self._build_server_page,
             "terminal": self._build_terminal_page,
             "activity": self._build_activity_page,
@@ -1011,6 +1055,8 @@ class AdbTunnelMainWindow(QMainWindow):
             self._mdns_tick()
         if key == "terminal":
             self.cmd_input.setFocus()
+        if key == "files":
+            self.files.on_show()
 
     def _current_page(self) -> str:
         idx = self.stack.currentIndex()
@@ -1282,6 +1328,23 @@ class AdbTunnelMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ server
 
+    def _build_files_page(self) -> QWidget:
+        from files_page import FilesPage  # imported late: it reuses this module's widgets
+
+        page, lay = self._page(
+            "Files",
+            "Browse, copy, move, rename and delete files on this PC, any connected device "
+            "(USB or Wi-Fi) and the SSH server.",
+            scroll=False,
+        )
+        self.files = FilesPage(self)
+        lay.addWidget(self.files, 1)
+        return page
+
+    def browse_device_files(self, serial: str) -> None:
+        self.go("files")
+        self.files.show_device(serial)
+
     def _build_server_page(self) -> QWidget:
         self.save_prof_btn = button("Save", self._save_current_profile, "primary")
         page, lay = self._page(
@@ -1428,22 +1491,6 @@ class AdbTunnelMainWindow(QMainWindow):
         lay.addLayout(bar)
         self._update_cmd_placeholder()
 
-        xfer, xl = card(14, 8)
-        xl.addWidget(label("FILE TRANSFER  ·  SERVER ↔ PHONE", "caption"))
-        self.remote_file_edit = QLineEdit("~/")
-        self.remote_file_edit.setObjectName("mono")
-        self.phone_file_edit = QLineEdit("/sdcard/Download/")
-        self.phone_file_edit.setObjectName("mono")
-        xr = QHBoxLayout()
-        xr.setSpacing(8)
-        xr.addWidget(label("Server", "fieldLabel"))
-        xr.addWidget(self.remote_file_edit, 1)
-        xr.addWidget(label("Phone", "fieldLabel"))
-        xr.addWidget(self.phone_file_edit, 1)
-        xr.addWidget(button("Push to phone", self._remote_push_to_phone, size="sm"))
-        xr.addWidget(button("Pull to server", self._remote_pull_from_phone, size="sm"))
-        xl.addLayout(xr)
-        lay.addWidget(xfer)
         return page
 
     def _update_cmd_placeholder(self) -> None:
@@ -1620,6 +1667,7 @@ class AdbTunnelMainWindow(QMainWindow):
         self.tunnel.profile = prof
         self._refresh_profile_combo()
         self._update_overview()
+        self.files.refresh_sources()
         if not quiet:
             self.notify(f"Saved profile “{prof.name}”", "ok")
         return prof
@@ -1763,6 +1811,7 @@ class AdbTunnelMainWindow(QMainWindow):
         if sig != self._device_sig:
             self._device_sig = sig
             self._render_devices(installed)
+            self.files.refresh_sources()
             if self._current_page() == "wireless":
                 self._render_mdns()
         self._update_overview()
@@ -2290,16 +2339,6 @@ class AdbTunnelMainWindow(QMainWindow):
         status = "ok" if code == 0 else f"exit {code}"
         self._console(f"[{status} · {ms} ms]\n", GREEN if code == 0 else RED)
 
-    def _remote_push_to_phone(self) -> None:
-        rem, ph = self.remote_file_edit.text().strip(), self.phone_file_edit.text().strip()
-        if rem and ph:
-            self.run_custom_command("adb", f"push {remote_quote(rem)} {shlex.quote(ph)}")
-
-    def _remote_pull_from_phone(self) -> None:
-        rem, ph = self.remote_file_edit.text().strip(), self.phone_file_edit.text().strip()
-        if rem and ph:
-            self.run_custom_command("adb", f"pull {shlex.quote(ph)} {remote_quote(rem)}")
-
     def _console(self, text: str, color: str) -> None:
         cur = self.console_output.textCursor()
         cur.movePosition(QTextCursor.End)
@@ -2389,6 +2428,10 @@ class AdbTunnelMainWindow(QMainWindow):
                 pass
         if self.tray_icon:
             self.tray_icon.hide()
+        try:
+            self.files.shutdown()
+        except Exception:
+            pass
         # Closing the SSH session can block on a dead network; don't freeze the window on exit.
         self.tunnel._running = False
         threading.Thread(target=self.tunnel.stop, daemon=True).start()

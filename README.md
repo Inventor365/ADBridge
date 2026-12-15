@@ -51,11 +51,18 @@ Once connected, any terminal, build script, or IDE on the remote SSH server can 
   - Intercepts and blocks accidental remote `adb kill-server` commands so remote scripts cannot kill your local PC's ADB daemon.
   - Automatic port fallback (`15037`) on shared multi-user servers if port `5037` is occupied by another user.
   - Built-in SSH keepalive and automatic reconnection if your network drops.
-- **Built-in Remote ADB Terminal & File Transfer**:
+- **Dual-Pane File Manager** (PC ↔ Device ↔ Server):
+  - Each pane shows **This PC**, **any connected device** (USB, Wi-Fi / Wireless Debugging, emulator, or a custom recovery) or the **SSH server** (SFTP).
+  - Browse with places, back/up, an editable path bar and sortable columns; **copy, move, paste, rename, delete and create folders** anywhere.
+  - Move items between any two places with the **Copy to →** button, **drag & drop** (hold Shift to move), or **Ctrl+C / Ctrl+X / Ctrl+V**.
+    Device ↔ server transfers are staged through this PC automatically; the tunnel does not need to be running.
+  - Drop files from Explorer / Finder / your desktop to upload them; items copied from a *This PC* pane paste straight into Explorer / Finder.
+  - Progress bar with live byte counts, **Cancel**, a job queue, and a Replace / Keep both / Skip prompt when names clash.
+  - Double-click a remote file to open a temporary copy with your default app. Local deletes go to the Recycle Bin / Trash.
+- **Built-in Remote ADB Terminal**:
   - Execute `adb` or Linux shell commands directly on the remote SSH server from the GUI.
   - One-click diagnostic actions (`adb devices -l`, Device Props, Kernel `uname -a`, Battery & Thermal, Storage `df -h`, Top CPU, Logcat).
-  - Direct **Remote Server <-> Phone** file push/pull (`adb push` / `adb pull`) over the tunnel.
-- **Clean Sidebar UI**: Overview · Devices · Wireless · Server · Terminal · Activity, dark theme, system-tray mode, cross-platform fonts.
+- **Clean Sidebar UI**: Overview · Devices · Wireless · Files · Server · Terminal · Activity, dark theme, system-tray mode, cross-platform fonts.
 - **Configurable Server Profiles & Quick SSH String Parser**:
   - Paste any SSH command string (e.g., `ssh user@your-server.com -p 2222`) to automatically populate Host, Port, and Username.
   - Save, switch, and manage multiple server profiles. All credentials are stored locally in `~/.adbridge/config.json` (never inside the git repository).
@@ -151,15 +158,16 @@ ADBridge checks your environment on startup and clearly informs you if any packa
 python main.py
 ```
 
-The window has a sidebar with six pages:
+The window has a sidebar with seven pages:
 
 | Page | What it's for |
 | :--- | :--- |
 | **Overview** | Device → PC → Server status at a glance, Start/Stop tunnel, live traffic stats, and the exact command to run on the server. |
 | **Devices** | Every device the local adb server sees (USB, Wi-Fi, emulator, recovery) with model, Android version and battery. Pick the tunnel device, **Switch to Wi-Fi** a USB phone, or disconnect a wireless one. |
 | **Wireless** | Android 11+ Wireless Debugging: auto-discovered **nearby devices** (mDNS) with one-click Connect/Pair, **QR-code pairing**, pairing-code pairing, manual `IP:port` connect with history, and a LAN scan for legacy port-5555 devices. |
+| **Files** | Dual-pane file manager: each side shows This PC, any connected device (USB / Wi-Fi / recovery) or the SSH server. Copy / move between panes (button, drag & drop or Ctrl+C/X/V), rename (F2), delete (Del), new folder (Ctrl+Shift+N), open remote files, upload by dropping files from your desktop. |
 | **Server** | SSH profiles (new / rename / delete), paste-an-`ssh`-command quick fill, key or password auth, ports and tunnel options. |
-| **Terminal** | Run `adb` on the server through the tunnel, shell commands on the server, or `adb` locally; quick-command menu and server ↔ phone push/pull. |
+| **Terminal** | Run `adb` on the server through the tunnel, shell commands on the server, or `adb` locally, with a quick-command menu. |
 | **Activity** | Colour-coded tunnel log with filters (hide adb traffic / warnings only). |
 
 Typical flow:
@@ -170,6 +178,13 @@ Typical flow:
    It pairs and connects automatically. Next time the phone shows up under *Nearby devices* with a **Connect** button.
 3. Press **Start tunnel**. On the server, run `adb devices -l` (Overview shows the exact command, including
    `ADB_SERVER_SOCKET` when a non-default port is used).
+
+File manager notes:
+
+- Device storage is under `/sdcard` (*Places* lists Download, DCIM, Pictures…). Without root, Android blocks folders such as `/data`;
+  `/data/local/tmp` is writable by adb. In a custom recovery (TWRP / OrangeFox) the whole filesystem is accessible.
+- The server pane uses SFTP with the credentials from the **Server** page (the SFTP subsystem is enabled by default on OpenSSH).
+- Copies between a device and the server go through a temporary folder on this PC, so they need free space here for the largest item.
 
 > Wireless discovery uses adb's built-in mDNS. If nearby devices or the QR scan aren't detected, allow `adb.exe`
 > through Windows Firewall on private networks, make sure PC and phone share the same Wi-Fi, or use the pairing-code tab.
@@ -199,6 +214,8 @@ python main.py --auto-connect
 ADBridge/
 ├── main.py                  # Application entry point (GUI, CLI, & dependency bootstrapper)
 ├── gui.py                   # PySide6 sidebar GUI: overview, devices, wireless pairing, server, terminal, activity
+├── files_page.py            # Dual-pane file manager page (PC / device / server)
+├── file_ops.py              # File backends: local disk, adb device (shell/push/pull) and SSH server (SFTP)
 ├── tunnel_engine.py         # LocalAdbManager (USB/Wi-Fi/mDNS) & AdbSshTunnel (SSH reverse tunnel + smart ADB proxy)
 ├── dependencies.py          # Dependency checker & auto-installer for pip packages + Google Platform-Tools
 ├── config.py                # Server profile manager (~/.adbridge/config.json) & SSH command parser
