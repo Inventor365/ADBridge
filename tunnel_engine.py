@@ -359,6 +359,10 @@ def scan_subnet_for_adb(
     return found
 
 
+# Device-scoped `host:` queries that, without a serial, mean "the only device" (see lock_selected_device).
+DEVICE_QUERIES = {"features", "get-state", "get-serialno", "get-devpath"}
+
+
 class AdbSshTunnel:
     """
     Manages the SSH connection to the remote server and forwards remote 127.0.0.1:<remote_adb_port>
@@ -744,9 +748,16 @@ class AdbSshTunnel:
                 new_payload = f"host:transport:{locked_serial}".encode("utf-8")
                 data = f"{len(new_payload):04x}".encode("ascii") + new_payload + rest
                 payload = f"host:transport:{locked_serial}"
+            elif payload.startswith(("host:", "host-any:", "host-usb:")) and \
+                    payload.split(":", 1)[1] in DEVICE_QUERIES:
+                # Serial-less device queries (newer adb clients send `host:features` before every command):
+                # with several devices attached the adb server rejects them as "more than one device".
+                payload = f"host-serial:{locked_serial}:{payload.split(':', 1)[1]}"
+                new_payload = payload.encode("utf-8")
+                data = f"{len(new_payload):04x}".encode("ascii") + new_payload + rest
 
         noisy = {"host:version", "host:features"}
-        log_summary = None if payload in noisy else payload
+        log_summary = None if payload in noisy or payload.endswith(":features") else payload
         return data, None, log_summary
 
     def _handle_forwarded_channel(self, chan: paramiko.Channel, local_adb_port: int) -> None:
