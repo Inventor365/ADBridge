@@ -45,7 +45,12 @@ Once connected, any terminal, build script, or IDE on the remote SSH server can 
   - **All Connection Modes**: USB 2.0/3.0, Wireless ADB (`IP:Port`), **Android 11+ Wireless Debugging Pairing** (6-digit pairing code), TCP/IP `5555` mode, Android Studio Emulators, WSA, and Waydroid.
   - **All Device States**: Standard booted Android (`device`), Custom Recoveries like TWRP/OrangeFox/Lineage Recovery (`recovery`), `sideload`, and automatic alerts for `unauthorized` (RSA prompt) or `offline` states.
   - **Cross-Version ADB Protocol Bridging**: Automatically translates `host:version` handshakes so remote and local `adb` binaries never clash with `adb server version (X) doesn't match this client (Y); killing...`.
-  - **Multi-Device Serial Locking**: Lock the tunnel to a single chosen device when multiple phones or emulators are plugged into your PC.
+  - **Multiple Devices at Once**: every device on your PC is tunneled to the server together; address each with `adb -s <serial>`.
+  - **Per-Device Tunnel Toggle**: untick *Tunnel* on a device to hide it from the server. It disappears from `adb devices`
+    (and live `track-devices` lists used by IDEs), and direct access with `-s` is refused. Re-tick it to share it again instantly, no tunnel restart.
+  - **Default Device**: with *Send server commands without -s to the default device* on, plain `adb shell` / `adb install` on the
+    server go to the device marked **Default device**, instead of failing with "more than one device". When only one device is shared,
+    commands without `-s` go to it automatically.
 - **Smart SSH Tunnel Engine**:
   - Binds both IPv4 (`127.0.0.1:5037`) and IPv6 (`[::1]:5037`) on the remote server with `TCP_NODELAY` for low-latency command execution.
   - Intercepts and blocks accidental remote `adb kill-server` commands so remote scripts cannot kill your local PC's ADB daemon.
@@ -163,7 +168,7 @@ The window has a sidebar with seven pages:
 | Page | What it's for |
 | :--- | :--- |
 | **Overview** | Device → PC → Server status at a glance, Start/Stop tunnel, live traffic stats, and the exact command to run on the server. |
-| **Devices** | Every device the local adb server sees (USB, Wi-Fi, emulator, recovery) with model, Android version and battery. Pick the tunnel device, **Switch to Wi-Fi** a USB phone, or disconnect a wireless one. |
+| **Devices** | Every device the local adb server sees (USB, Wi-Fi, emulator, recovery) with model, Android version and battery. Tick **Tunnel** for each device the server may use, **Make default** the one that answers commands without `-s`, **Switch to Wi-Fi** a USB phone, or disconnect a wireless one. |
 | **Wireless** | Android 11+ Wireless Debugging: auto-discovered **nearby devices** (mDNS) with one-click Connect/Pair, **QR-code pairing**, pairing-code pairing, manual `IP:port` connect with history, and a LAN scan for legacy port-5555 devices. |
 | **Files** | Dual-pane file manager: each side shows This PC, any connected device (USB / Wi-Fi / recovery) or the SSH server. Copy / move between panes (button, drag & drop or Ctrl+C/X/V), rename (F2), delete (Del), new folder (Ctrl+Shift+N), open remote files, upload by dropping files from your desktop. |
 | **Server** | SSH profiles (new / rename / delete), paste-an-`ssh`-command quick fill, key or password auth, ports and tunnel options. |
@@ -178,6 +183,14 @@ Typical flow:
    It pairs and connects automatically. Next time the phone shows up under *Nearby devices* with a **Connect** button.
 3. Press **Start tunnel**. On the server, run `adb devices -l` (Overview shows the exact command, including
    `ADB_SERVER_SOCKET` when a non-default port is used).
+
+Several devices:
+
+- All ticked devices are visible on the server at once: `adb devices -l`, then `adb -s <serial> shell …` for each.
+- To keep a device private (for example a personal phone that's also plugged in), untick its **Tunnel** checkbox on the
+  **Devices** page. The choice is saved and applies to the headless CLI mode too.
+- To let tools that don't pass `-s` work, pick a **Default device** and enable
+  *Send server commands without -s to the default device* on the **Server** page. `-s <serial>` still reaches the other devices.
 
 File manager notes:
 
