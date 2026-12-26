@@ -359,6 +359,64 @@ def scan_subnet_for_adb(
     return found
 
 
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("adb server closed the connection")
+        buf += chunk
+    return buf
+
+
+def _adb_reply(ok: bool, body: str) -> bytes:
+    raw = body.encode("utf-8")
+    return (b"OKAY" if ok else b"FAIL") + f"{len(raw):04x}".encode("ascii") + raw
+
+
+def _filter_device_listing(body: bytes, hidden: set) -> bytes:
+    keep = [ln for ln in body.split(b"\n") if ln.strip() and ln.split()[0].decode("utf-8", "replace") not in hidden]
+    return b"".join(ln + b"\n" for ln in keep)
+
+
+class _TrackDevicesFilter:
+    """Filters the OKAY + [4-hex length][device list]... stream of host:track-devices."""
+
+    def __init__(self, hidden_fn: Callable[[], set]):
+        self.hidden_fn = hidden_fn
+        self.buf = b""
+        self.state = "status"
+
+    def feed(self, data: bytes) -> bytes:
+        if self.state == "raw":
+            return data
+        self.buf += data
+        out = b""
+        if self.state == "status":
+            if len(self.buf) < 4:
+                return b""
+            status, self.buf = self.buf[:4], self.buf[4:]
+            out += status
+            if status != b"OKAY":
+                self.state = "raw"
+                out, self.buf = out + self.buf, b""
+                return out
+            self.state = "frames"
+        while len(self.buf) >= 4:
+            try:
+                n = int(self.buf[:4], 16)
+            except ValueError:
+                self.state = "raw"
+                out, self.buf = out + self.buf, b""
+                return out
+            if len(self.buf) < 4 + n:
+                break
+            body, self.buf = self.buf[4: 4 + n], self.buf[4 + n:]
+            body = _filter_device_listing(body, self.hidden_fn())
+            out += f"{len(body):04x}".encode("ascii") + body
+        return out
+
+
 # Device-scoped `host:` queries that, without a serial, mean "the only device" (see lock_selected_device).
 DEVICE_QUERIES = {"features", "get-state", "get-serialno", "get-devpath"}
 
@@ -383,6 +441,7 @@ class AdbSshTunnel:
         self.transport: Optional[paramiko.Transport] = None
         self.profile: Optional[ServerProfile] = None
         self.selected_device_serial: str = ""
+        self.hidden_serials: set = set()  # local devices not shared with the server
 
         self._running = False
         self._state = "DISCONNECTED"
@@ -711,7 +770,49 @@ class AdbSshTunnel:
                 if not self._running or not transport.is_active():
                     break
 
-    def _transform_initial_adb_packet(self, data: bytes) -> Tuple[Optional[bytes], Optional[bytes], Optional[str]]:
+    def _local_query(self, payload: str, local_port: int) -> Tuple[bool, str]:
+        """One adb host request to the local adb server; returns (ok, body)."""
+        try:
+            with socket.create_connection(("127.0.0.1", local_port), timeout=5.0) as s:
+                s.sendall(f"{len(payload):04x}{payload}".encode("utf-8"))
+                status = _recv_exact(s, 4)
+                body = _recv_exact(s, int(_recv_exact(s, 4), 16))
+                return status == b"OKAY", body.decode("utf-8", "replace")
+        except Exception as e:
+            return False, str(e)
+
+    def _local_devices(self, local_port: int) -> List[Tuple[str, str, str]]:
+        """[(serial, state, transport_id)] from the local adb server."""
+        ok, body = self._local_query("host:devices-l", local_port)
+        out = []
+        for line in body.splitlines() if ok else []:
+            parts = line.split()
+            if len(parts) >= 2:
+                tid = next((p.split(":", 1)[1] for p in parts if p.startswith("transport_id:")), "")
+                out.append((parts[0], parts[1], tid))
+        return out
+
+    def _explicit_target(self, payload: str, hidden: set, local_port: int) -> str:
+        """The hidden serial this request explicitly addresses, or ''."""
+        for serial in hidden:
+            if payload in (f"host:transport:{serial}", f"host:tport:serial:{serial}") or \
+                    payload.startswith(f"host-serial:{serial}:"):
+                return serial
+        tid = ""
+        for prefix in ("host:transport-id:", "host:tport:id:"):
+            if payload.startswith(prefix):
+                tid = payload[len(prefix):]
+        if payload.startswith("host-transport-id:"):
+            tid = payload[len("host-transport-id:"):].split(":", 1)[0]
+        if tid:
+            for serial, _state, t in self._local_devices(local_port):
+                if t == tid and serial in hidden:
+                    return serial
+        return ""
+
+    def _transform_initial_adb_packet(
+        self, data: bytes, local_port: int = 5037
+    ) -> Tuple[Optional[bytes], Optional[bytes], Optional[str]]:
         """
         Inspects the first packet sent by the remote `adb` client.
         Returns (transformed_bytes_for_local_server, direct_reply_bytes_if_intercepted, log_summary).
@@ -737,22 +838,43 @@ class AdbSshTunnel:
         if payload == "host:kill" and self.profile and self.profile.block_remote_kill:
             return None, b"OKAY", "Blocked remote 'adb kill-server' from stopping local ADB server"
 
-        # 3. Rewrite transport-any / tport:any if device lock is enabled
-        locked_serial = self.selected_device_serial.strip()
-        if locked_serial and self.profile and self.profile.lock_selected_device:
-            if payload in ("host:tport:any", "host:tport:usb"):
-                new_payload = f"host:tport:serial:{locked_serial}".encode("utf-8")
-                data = f"{len(new_payload):04x}".encode("ascii") + new_payload + rest
-                payload = f"host:tport:serial:{locked_serial}"
-            elif payload in ("host:transport-any", "host:transport-usb"):
-                new_payload = f"host:transport:{locked_serial}".encode("utf-8")
-                data = f"{len(new_payload):04x}".encode("ascii") + new_payload + rest
-                payload = f"host:transport:{locked_serial}"
-            elif payload.startswith(("host:", "host-any:", "host-usb:")) and \
-                    payload.split(":", 1)[1] in DEVICE_QUERIES:
-                # Serial-less device queries (newer adb clients send `host:features` before every command):
-                # with several devices attached the adb server rejects them as "more than one device".
-                payload = f"host-serial:{locked_serial}:{payload.split(':', 1)[1]}"
+        # 3. Devices the user chose not to share are invisible and unreachable from the server.
+        hidden = set(self.hidden_serials)
+        if hidden:
+            if payload in ("host:devices", "host:devices-l") and not rest:
+                ok, body = self._local_query(payload, local_port)
+                if ok:
+                    body = _filter_device_listing(body.encode("utf-8"), hidden).decode("utf-8", "replace")
+                return None, _adb_reply(ok, body), None
+            target = self._explicit_target(payload, hidden, local_port)
+            if target:
+                return None, _adb_reply(False, f"device '{target}' not found"), \
+                    f"Blocked server access to unshared device {target}"
+
+        # 4. Serial-less requests ("the only device"): pin them to the tunnel device when the lock is on,
+        #    or to the single shared device when others are hidden.
+        query = payload.split(":", 1)[1] if payload.startswith(("host:", "host-any:", "host-usb:")) else ""
+        anyish = payload in ("host:tport:any", "host:tport:usb", "host:transport-any", "host:transport-usb") \
+            or query in DEVICE_QUERIES
+        if anyish:
+            default = ""
+            locked_serial = self.selected_device_serial.strip()
+            if locked_serial and locked_serial not in hidden and self.profile and self.profile.lock_selected_device:
+                default = locked_serial
+            elif hidden:
+                shared = [d for d in self._local_devices(local_port) if d[0] not in hidden]
+                if len(shared) == 1:
+                    default = shared[0][0]
+                elif not shared:
+                    return None, _adb_reply(False, "no devices/emulators found"), None
+            if default:
+                if payload.startswith("host:tport:"):
+                    payload = f"host:tport:serial:{default}"
+                elif payload.startswith("host:transport"):
+                    payload = f"host:transport:{default}"
+                else:
+                    # newer adb clients send `host:features` before every command
+                    payload = f"host-serial:{default}:{query}"
                 new_payload = payload.encode("utf-8")
                 data = f"{len(new_payload):04x}".encode("ascii") + new_payload + rest
 
@@ -769,7 +891,7 @@ class AdbSshTunnel:
             if not first_chunk:
                 return
 
-            transformed, direct_reply, summary = self._transform_initial_adb_packet(first_chunk)
+            transformed, direct_reply, summary = self._transform_initial_adb_packet(first_chunk, local_adb_port)
             if direct_reply is not None:
                 chan.sendall(direct_reply)
                 self.bytes_rx += len(first_chunk)
@@ -788,6 +910,14 @@ class AdbSshTunnel:
 
             chan.settimeout(None)
             local_sock.settimeout(None)
+            # Live device lists (`adb track-devices`, IDEs, wait-for-device) must hide unshared devices too.
+            track = None
+            try:
+                first_payload = transformed[4: 4 + int(transformed[:4], 16)]
+            except ValueError:
+                first_payload = b""
+            if first_payload in (b"host:track-devices", b"host:track-devices-l"):
+                track = _TrackDevicesFilter(lambda: set(self.hidden_serials))
 
             done_event = threading.Event()
 
@@ -836,6 +966,10 @@ class AdbSshTunnel:
                         buf = local_sock.recv(65536)
                         if not buf:
                             break
+                        if track is not None:
+                            buf = track.feed(buf)
+                            if not buf:
+                                continue
                         chan.sendall(buf)
                         self.bytes_tx += len(buf)
                 except Exception:

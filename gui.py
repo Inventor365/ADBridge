@@ -793,8 +793,11 @@ class DeviceRow(QFrame):
             dev.state, dev.state.capitalize()
         )
         title_row.addWidget(Pill(state_txt, state_kind))
-        if selected:
-            title_row.addWidget(Pill("Tunnel device", "ok"))
+        shared = dev.serial not in win.cfg.unshared_serials
+        if not shared:
+            title_row.addWidget(Pill("Hidden from server", "off"))
+        elif selected:
+            title_row.addWidget(Pill("Default device", "ok"))
         title_row.addStretch(1)
         info.addLayout(title_row)
 
@@ -820,11 +823,18 @@ class DeviceRow(QFrame):
                                tip="Browse, upload and download files on this device"))
         if dev.is_wireless:
             h.addWidget(button("Disconnect", lambda: win.disconnect_wireless(dev.serial), size="sm"))
-        if not selected:
-            h.addWidget(button("Use for tunnel", lambda: win.select_device(dev.serial), "primary", "sm"))
+        share = QCheckBox("Tunnel")
+        share.setChecked(shared)
+        share.setCursor(Qt.PointingHandCursor)
+        share.setToolTip("Share this device with the SSH server. Unshared devices are invisible to the server.")
+        share.toggled.connect(lambda on: win.set_device_shared(dev.serial, on))
+        h.addWidget(share)
+        if shared and not selected:
+            h.addWidget(button("Make default", lambda: win.select_device(dev.serial), "primary", "sm",
+                               "Server commands without -s go to this device (with the device lock on)"))
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and self.dev.serial not in self.win.cfg.unshared_serials:
             self.win.select_device(self.dev.serial)
         super().mousePressEvent(event)
 
@@ -881,6 +891,7 @@ class AdbTunnelMainWindow(QMainWindow):
             on_state_change=lambda st: self.signals.state_signal.emit(st),
         )
 
+        self.tunnel.hidden_serials = set(self.cfg.unshared_serials)
         self.devices: List[AdbDevice] = []
         self._device_sig = None
         self._refreshing_devices = False
@@ -1162,7 +1173,7 @@ class AdbTunnelMainWindow(QMainWindow):
     def _build_devices_page(self) -> QWidget:
         page, lay = self._page(
             "Devices",
-            "Android devices visible to the local adb server. Pick the one the tunnel should target.",
+            "Android devices on this PC. Tick Tunnel for each device the server may use; the default device answers commands without -s.",
             [
                 button("Reconnect offline", self._reconnect_offline_devices),
                 button("Restart ADB", self._restart_local_adb),
@@ -1432,7 +1443,7 @@ class AdbTunnelMainWindow(QMainWindow):
 
         self.auto_reconnect_cb = QCheckBox("Reconnect automatically if the SSH connection drops")
         self.block_kill_cb = QCheckBox("Ignore “adb kill-server” sent from the server (protects this PC's adb)")
-        self.lock_device_cb = QCheckBox("Route server commands to the selected tunnel device only")
+        self.lock_device_cb = QCheckBox("Send server commands without -s to the default device")
         self.auto_start_cb = QCheckBox("Start the tunnel when ADBridge opens")
         self.tray_cb = QCheckBox("Keep running in the system tray when the window is closed")
         self.auto_start_cb.toggled.connect(self._save_app_prefs)
@@ -1796,9 +1807,11 @@ class AdbTunnelMainWindow(QMainWindow):
         self.devices = devs
 
         # Auto-select the first online device if nothing valid is selected
-        serials = [d.serial for d in devs]
-        if devs and self.cfg.selected_device_serial not in serials:
-            first = next((d for d in devs if d.state == "device"), devs[0])
+        hidden = set(self.cfg.unshared_serials)
+        serials = [d.serial for d in devs if d.serial not in hidden]
+        if serials and self.cfg.selected_device_serial not in serials:
+            pool = [d for d in devs if d.serial not in hidden]
+            first = next((d for d in pool if d.state == "device"), pool[0])
             self.cfg.selected_device_serial = first.serial
             self.tunnel.selected_device_serial = first.serial
             sig = (installed, first.serial, sig[2])
@@ -1850,6 +1863,22 @@ class AdbTunnelMainWindow(QMainWindow):
         save_config(self.cfg)
         self._device_sig = None
         self._on_devices_updated(self.devices)
+
+    def set_device_shared(self, serial: str, shared: bool) -> None:
+        hidden = [s for s in self.cfg.unshared_serials if s != serial]
+        if not shared:
+            hidden.append(serial)
+        self.cfg.unshared_serials = hidden
+        self.tunnel.hidden_serials = set(hidden)
+        if not shared and serial == self.cfg.selected_device_serial:
+            self.cfg.selected_device_serial = ""  # picks another shared device below
+        save_config(self.cfg)
+        dev = next((d for d in self.devices if d.serial == serial), None)
+        name = dev.friendly_model if dev else serial
+        self.notify(f"{name} is {'shared with' if shared else 'hidden from'} the server", "ok" if shared else "info")
+        self._append_log(f"{name} ({serial}) {'shared with' if shared else 'hidden from'} the server", "INFO")
+        self._device_sig = None
+        QTimer.singleShot(0, lambda: self._on_devices_updated(self.devices))
 
     def selected_device(self) -> Optional[AdbDevice]:
         return next((d for d in self.devices if d.serial == self.cfg.selected_device_serial), None)

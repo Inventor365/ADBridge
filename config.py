@@ -30,6 +30,7 @@ class AppConfig:
     auto_connect_on_startup: bool = False
     minimize_to_tray: bool = False
     recent_wireless: List[str] = field(default_factory=list)
+    unshared_serials: List[str] = field(default_factory=list)  # local devices hidden from the server
     profiles: List[ServerProfile] = field(default_factory=lambda: [ServerProfile()])
 
     def get_active_profile(self) -> ServerProfile:
@@ -143,6 +144,7 @@ def load_config() -> AppConfig:
             auto_connect_on_startup=raw.get("auto_connect_on_startup", False),
             minimize_to_tray=raw.get("minimize_to_tray", False),
             recent_wireless=[str(a) for a in raw.get("recent_wireless", []) if a],
+            unshared_serials=[str(a) for a in raw.get("unshared_serials", []) if a],
             profiles=profiles,
         )
     except Exception:
@@ -159,6 +161,7 @@ def save_config(cfg: AppConfig) -> None:
         "auto_connect_on_startup": cfg.auto_connect_on_startup,
         "minimize_to_tray": cfg.minimize_to_tray,
         "recent_wireless": cfg.recent_wireless,
+        "unshared_serials": cfg.unshared_serials,
         "profiles": [asdict(p) for p in cfg.profiles],
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:

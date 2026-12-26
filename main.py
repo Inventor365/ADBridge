@@ -98,11 +98,16 @@ def run_cli(args) -> int:
     else:
         print(" (No local ADB devices currently attached)")
 
-    serial = args.serial or (devs[0].serial if devs else "")
+    hidden = set(cfg.unshared_serials)
+    shared = [d for d in devs if d.serial not in hidden]
+    serial = args.serial or (shared[0].serial if shared else "")
     tunnel = AdbSshTunnel(
         adb_mgr,
         on_log=lambda m, l="INFO": print(f"[{l}] {m}", flush=True),
     )
+    tunnel.hidden_serials = hidden
+    if hidden:
+        print(" Not shared with the server:", ", ".join(sorted(hidden)))
     tunnel.start(profile, selected_device_serial=serial)
 
     try:
